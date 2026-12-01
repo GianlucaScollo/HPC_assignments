@@ -65,7 +65,7 @@ static void kernel_atax(int nx, int ny,
   int actual_threads = nthreads;
 
   // Allocate one zero-initialized partial output vector for each thread
-  DATA_TYPE *partial_y = calloc((size_t)nthreads * ny, sizeof(DATA_TYPE));
+  DATA_TYPE *partial_y = (DATA_TYPE *)calloc((size_t)nthreads * ny, sizeof(DATA_TYPE));
 
   if (partial_y == NULL)
   {
