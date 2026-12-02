@@ -32,10 +32,8 @@
 #include <unistd.h>
 #include <string.h>
 #include <math.h>
-
-extern "C" {
 #include <polybench.h>
-}
+
 #include "atax.h"
 
 /* Controllo errori delle chiamate CUDA: stampa file/riga ed esce in caso di errore */
