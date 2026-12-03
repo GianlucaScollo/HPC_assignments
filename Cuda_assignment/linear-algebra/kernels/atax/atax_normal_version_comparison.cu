@@ -1,21 +1,38 @@
 /*
  * ATAX: y = A^T * (A * x)
  *
- * This file runs THREE implementations of the same kernel, one after the
+ * This file runs FIVE implementations of the same kernel, one after the
  * other, on the same input data, and compares their execution times:
  *
- *  1) HOST   (CPU) sequential  - the original PolyBench kernel (atax_seq)
- *  2) HOST   (CPU) OpenMP      - rows of A for tmp, columns of A for y (atax_A)
- *  3) DEVICE (GPU) CUDA        - two kernels, described below
+ *  1) HOST   (CPU) sequential              - original PolyBench kernel (atax_seq)
+ *  2) HOST   (CPU) OpenMP                  - rows of A for tmp, columns of A for y (atax_A)
+ *  3) HOST   (CPU) OpenMP + transposition  - blocked transposition A -> At, then
+ *                                            both products walk memory by rows
+ *  4) DEVICE (GPU) CUDA                    - two kernels, no transposition
+ *  5) DEVICE (GPU) CUDA + transposition    - tiled transposition kernel + two
+ *                                            gemv kernels (atax_t)
  *
  * Every result is validated against the reference file with check_reference()
  * (the same validation used by the other atax_*.cu versions).
  *
- * CUDA version
- * ------------
- * The computation is split in two kernels executed in sequence on the GPU;
- * the intermediate vector tmp stays in device memory.
+ * OpenMP version with transposition (3)
+ * -------------------------------------
+ * In atax_A the second product y[j] = sum_i A[i][j] * tmp[i] walks A by
+ * columns: every access jumps ny elements ahead, so cache lines are used
+ * badly and the hardware prefetcher cannot help. Here A is first transposed
+ * into At (ny x nx) with a blocked (tiled) algorithm: the matrix is split in
+ * HTB x HTB blocks, small enough that the source block and the destination
+ * block both stay in L1/L2 cache, so neither the reads nor the writes thrash
+ * the cache. The blocks are distributed among the threads (collapse(2)).
+ * After that:
+ *   - tmp[i] = sum_j A[i][j]  * x[j]    -> row i of A,  contiguous
+ *   - y[j]   = sum_i At[j][i] * tmp[i]  -> row j of At, contiguous
+ * Both inner loops are unit-stride dot products, vectorized with
+ * "omp simd reduction". The transposition time is included in the total and
+ * is also reported separately.
  *
+ * CUDA version without transposition (4)
+ * --------------------------------------
  *  1) atax_kernel1: tmp = A * x
  *     Each block (TILE x ROWS = 32 x 8 threads) computes TILE = 32 rows of
  *     tmp. The matrix is traversed in TILE x TILE tiles loaded into shared
@@ -34,13 +51,26 @@
  *     BS2 elements into shared memory and re-read in broadcast by all the
  *     threads of the block.
  *
+ * CUDA version with transposition (5)
+ * -----------------------------------
+ *  1) transpose_kernel: At = A^T, using TILE x (TILE+1) tiles in shared
+ *     memory, so that both the read of A and the write of At are coalesced.
+ *  2) gemv_t_kernel(At, x) -> tmp: out[c] = sum_r M[r][c] * v[r], one thread
+ *     per column. With M = At, column c of At is row c of A, so this gives
+ *     tmp = A * x with coalesced accesses.
+ *  3) gemv_t_kernel(A, tmp) -> y: the same kernel on A gives y = A^T * tmp.
+ *  So a single "column" gemv kernel is reused for both products, at the
+ *  price of the transposition and of an extra nx*ny buffer on the device.
+ *
  * Timing
  * ------
  * All the times are measured with the PolyBench timers (so the build must
  * define -DPOLYBENCH_TIME), which keeps them comparable with the other
- * atax_*.cu versions. For the GPU two numbers are reported:
+ * atax_*.cu versions. For the GPU versions two numbers are reported:
  *   - total   : host->device copies + kernels + device->host copy
- *   - kernels : the two kernels only, measured with CUDA events
+ *   - kernels : the kernels only, measured with CUDA events
+ * (for version 5 the kernel time is also split into transposition and
+ * products).
  *
  * Optional build flag:
  *   -DUSE_PINNED : register the host buffers as pinned memory to speed up
@@ -77,9 +107,13 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort =
   }
 }
 
-#define TILE 32   /* side of the A tile (kernel1) = rows of tmp per block = warp width */
-#define ROWS 8    /* thread rows per block in kernel1 (32x8 block = 256 threads) */
-#define BS2  256  /* threads per block in kernel2 and size of the tmp chunk in shared memory */
+#define TILE 32   /* side of the A tile (kernel1, transpose) = warp width */
+#define ROWS 8    /* thread rows per block in kernel1 / transpose (32x8 = 256 threads) */
+#define BS2  256  /* threads per block in the gemv kernels and size of the vector chunk in shared memory */
+
+#define HTB  32   /* side of the blocks of the host (OpenMP) transposition */
+
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 /* Array initialization (identical to the original PolyBench version) */
 static void init_array(int nx, int ny,
@@ -174,7 +208,72 @@ static void kernel_atax_omp(int nx, int ny,
 }
 
 /* ------------------------------------------------------------------------ */
-/* DEVICE version: CUDA kernels                                             */
+/* HOST version 3: OpenMP ATAX kernel with blocked transposition            */
+/* ------------------------------------------------------------------------ */
+static void kernel_atax_omp_t(int nx, int ny,
+                              DATA_TYPE POLYBENCH_2D(A, NX, NY, nx, ny),
+                              DATA_TYPE POLYBENCH_2D(At, NY, NX, ny, nx),
+                              DATA_TYPE POLYBENCH_1D(x, NY, ny),
+                              DATA_TYPE POLYBENCH_1D(y, NY, ny),
+                              DATA_TYPE POLYBENCH_1D(tmp, NX, nx),
+                              double *t_transpose)
+{
+  int i, j, ii, jj;
+  double t0 = omp_get_wtime();
+  double t1 = t0;
+
+  #pragma omp parallel private(i,j,ii,jj)
+  {
+    /* Step 1: At = A^T, block by block.
+       Each (ii, jj) block is an independent unit of work; collapse(2)
+       distributes all the blocks of the matrix among the threads.
+       Inside a block, the HTB rows of A being read and the HTB rows of At
+       being written all fit in cache at the same time. */
+    #pragma omp for collapse(2) schedule(static)
+    for (ii = 0; ii < _PB_NX; ii += HTB)
+      for (jj = 0; jj < _PB_NY; jj += HTB)
+      {
+        int imax = MIN(ii + HTB, _PB_NX);
+        int jmax = MIN(jj + HTB, _PB_NY);
+        for (i = ii; i < imax; i++)
+          for (j = jj; j < jmax; j++)
+            At[j][i] = A[i][j];
+      }
+    /* implicit barrier: At is complete */
+
+    #pragma omp master
+    t1 = omp_get_wtime();
+
+    /* Step 2: tmp = A * x. Row i of A is contiguous: unit-stride dot product */
+    #pragma omp for schedule(static)
+    for (i = 0; i < _PB_NX; i++)
+    {
+      DATA_TYPE s = 0;
+      #pragma omp simd reduction(+:s)
+      for (j = 0; j < _PB_NY; j++)
+        s += A[i][j] * x[j];
+      tmp[i] = s;
+    }
+    /* implicit barrier: tmp is complete */
+
+    /* Step 3: y = A^T * tmp = At * tmp. Row j of At (= column j of A) is
+       now contiguous too: no more strided accesses */
+    #pragma omp for schedule(static)
+    for (j = 0; j < _PB_NY; j++)
+    {
+      DATA_TYPE s = 0;
+      #pragma omp simd reduction(+:s)
+      for (i = 0; i < _PB_NX; i++)
+        s += At[j][i] * tmp[i];
+      y[j] = s;
+    }
+  }
+
+  *t_transpose = t1 - t0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* DEVICE version 4: CUDA kernels without transposition                     */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -266,26 +365,98 @@ __global__ void atax_kernel2(int nx, int ny,
     y[j] = sum;
 }
 
+/* ------------------------------------------------------------------------ */
+/* DEVICE version 5: CUDA kernels with transposition (atax_t)               */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Transposition At = A^T (A is nx x ny, At is ny x nx).
+ * Block of TILE x ROWS threads, each block moves one TILE x TILE tile:
+ * read of A coalesced along the columns of A, write of At coalesced along
+ * the columns of At; the tile in shared memory (with +1 padding) does the
+ * "turn" without bank conflicts.
+ */
+__global__ void transpose_kernel(int nx, int ny,
+                                 const DATA_TYPE *__restrict__ A,
+                                 DATA_TYPE *__restrict__ At)
+{
+  __shared__ DATA_TYPE tile[TILE][TILE + 1];
+
+  /* Read: (r, c) in A */
+  int c = blockIdx.x * TILE + threadIdx.x;
+  int r = blockIdx.y * TILE + threadIdx.y;
+  for (int k = 0; k < TILE; k += ROWS)
+    if (c < ny && r + k < nx)
+      tile[threadIdx.y + k][threadIdx.x] = A[(size_t)(r + k) * ny + c];
+
+  __syncthreads();
+
+  /* Write: the block indices are swapped, (r, c) is now in At */
+  c = blockIdx.y * TILE + threadIdx.x;
+  r = blockIdx.x * TILE + threadIdx.y;
+  for (int k = 0; k < TILE; k += ROWS)
+    if (c < nx && r + k < ny)
+      At[(size_t)(r + k) * nx + c] = tile[threadIdx.x][threadIdx.y + k];
+}
+
+/*
+ * "Column" gemv: out[c] = sum_r M[r][c] * v[r], M is rows x cols.
+ * One thread per column; the accesses M[r][c] are coalesced along c and the
+ * vector v is staged in shared memory in chunks of BS2 elements.
+ *   M = At (ny x nx), v = x   -> out = tmp = A * x
+ *   M = A  (nx x ny), v = tmp -> out = y   = A^T * tmp
+ */
+__global__ void gemv_t_kernel(int rows, int cols,
+                              const DATA_TYPE *__restrict__ M,
+                              const DATA_TYPE *__restrict__ v,
+                              DATA_TYPE *__restrict__ out)
+{
+  __shared__ DATA_TYPE vs[BS2];
+
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  DATA_TYPE sum = 0;
+
+  for (int r0 = 0; r0 < rows; r0 += BS2) {
+    int r = r0 + threadIdx.x;
+    vs[threadIdx.x] = (r < rows) ? v[r] : (DATA_TYPE)0;
+    __syncthreads();
+
+    int lim = min(BS2, rows - r0);
+    if (c < cols)
+      for (int k = 0; k < lim; k++)
+        sum += M[(size_t)(r0 + k) * cols + c] * vs[k];
+    __syncthreads();
+  }
+
+  if (c < cols)
+    out[c] = sum;
+}
+
 int main(int argc, char **argv)
 {
   int nx = NX;
   int ny = NY;
 
   /* Host data allocation.
-     y_seq, y_omp and y_gpu hold the result of each version, so that every
-     one of them can be validated separately; tmp is only used by the two
-     host versions (the GPU keeps its own tmp in device memory). */
+     y_seq, y_omp, y_omp_t, y_gpu and y_gpu_t hold the result of each
+     version, so that every one of them can be validated separately; tmp is
+     only used by the host versions (the GPU keeps its own tmp in device
+     memory); At is the transposed matrix used by the OpenMP version 3. */
   POLYBENCH_2D_ARRAY_DECL(A, DATA_TYPE, NX, NY, nx, ny);
+  POLYBENCH_2D_ARRAY_DECL(At, DATA_TYPE, NY, NX, ny, nx);
   POLYBENCH_1D_ARRAY_DECL(x, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(tmp, DATA_TYPE, NX, nx);
   POLYBENCH_1D_ARRAY_DECL(y_seq, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(y_omp, DATA_TYPE, NY, ny);
+  POLYBENCH_1D_ARRAY_DECL(y_omp_t, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(y_gpu, DATA_TYPE, NY, ny);
+  POLYBENCH_1D_ARRAY_DECL(y_gpu_t, DATA_TYPE, NY, ny);
 
   /* Initialize array(s). */
   init_array(nx, ny, POLYBENCH_ARRAY(A), POLYBENCH_ARRAY(x));
 
-  printf("ATAX: HOST sequential vs HOST OpenMP vs DEVICE CUDA\n");
+  printf("ATAX: HOST sequential vs HOST OpenMP (with/without transposition) "
+         "vs DEVICE CUDA (with/without transposition)\n");
   printf("OpenMP threads: %d\n\n", omp_get_max_threads());
 
   /* ---------------------------- HOST: sequential ------------------------ */
@@ -296,7 +467,7 @@ int main(int argc, char **argv)
                   POLYBENCH_ARRAY(y_seq),
                   POLYBENCH_ARRAY(tmp));
   polybench_stop_instruments;
-  printf("[HOST   (CPU) sequential] time (s): ");
+  printf("[HOST   (CPU) sequential       ] time (s): ");
   polybench_print_instruments;
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_seq));
   printf("\n");
@@ -309,91 +480,171 @@ int main(int argc, char **argv)
                   POLYBENCH_ARRAY(y_omp),
                   POLYBENCH_ARRAY(tmp));
   polybench_stop_instruments;
-  printf("[HOST   (CPU) OpenMP    ] time (s): ");
+  printf("[HOST   (CPU) OpenMP           ] time (s): ");
   polybench_print_instruments;
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_omp));
   printf("\n");
 
-  /* ----------------------------- DEVICE: CUDA --------------------------- */
+  /* ------------------ HOST: OpenMP with blocked transposition ----------- */
+  double t_omp_tr;
+  polybench_start_instruments;
+  kernel_atax_omp_t(nx, ny,
+                    POLYBENCH_ARRAY(A),
+                    POLYBENCH_ARRAY(At),
+                    POLYBENCH_ARRAY(x),
+                    POLYBENCH_ARRAY(y_omp_t),
+                    POLYBENCH_ARRAY(tmp),
+                    &t_omp_tr);
+  polybench_stop_instruments;
+  printf("[HOST   (CPU) OpenMP transp. total ] time (s): ");
+  polybench_print_instruments;
+  printf("[HOST   (CPU) OpenMP transp. only  ] time (s): %0.6f\n", t_omp_tr);
+  check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_omp_t));
+  printf("\n");
+
+  /* ------------------------- DEVICE: common setup ----------------------- */
 
   /* Flat pointers to the host arrays (A is contiguous, row-major) */
-  DATA_TYPE *h_A = &POLYBENCH_ARRAY(A)[0][0];
-  DATA_TYPE *h_x = &POLYBENCH_ARRAY(x)[0];
-  DATA_TYPE *h_y = &POLYBENCH_ARRAY(y_gpu)[0];
+  DATA_TYPE *h_A   = &POLYBENCH_ARRAY(A)[0][0];
+  DATA_TYPE *h_x   = &POLYBENCH_ARRAY(x)[0];
+  DATA_TYPE *h_y   = &POLYBENCH_ARRAY(y_gpu)[0];
+  DATA_TYPE *h_y_t = &POLYBENCH_ARRAY(y_gpu_t)[0];
 
   size_t bytesA = (size_t)nx * ny * sizeof(DATA_TYPE);
 
 #ifdef USE_PINNED
   /* Register the host memory as pinned: faster DMA transfers */
-  gpuErrchk(cudaHostRegister(h_A, bytesA, cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_x, ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_y, ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_A,   bytesA, cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_x,   ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_y,   ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_y_t, ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
 #endif
 
-  /* Device allocation; d_tmp is the intermediate vector and never goes back
-     to the host. Allocation is done before the timer starts, as in the
-     original version. */
-  DATA_TYPE *d_A, *d_x, *d_y, *d_tmp;
+  /* Device allocation (shared by both GPU versions; d_At is used only by
+     version 5). d_tmp is the intermediate vector and never goes back to the
+     host. Allocation is done before the timers start, as in the original
+     version, so the CUDA context creation is not measured. */
+  DATA_TYPE *d_A, *d_At, *d_x, *d_y, *d_tmp;
   gpuErrchk(cudaMalloc((void **)&d_A,   bytesA));
+  gpuErrchk(cudaMalloc((void **)&d_At,  bytesA));
   gpuErrchk(cudaMalloc((void **)&d_x,   ny * sizeof(DATA_TYPE)));
   gpuErrchk(cudaMalloc((void **)&d_y,   ny * sizeof(DATA_TYPE)));
   gpuErrchk(cudaMalloc((void **)&d_tmp, nx * sizeof(DATA_TYPE)));
 
-  /* Launch configuration:
-     kernel1 -> one 32x8 block every TILE rows of A
-     kernel2 -> one thread per column, blocks of BS2 threads */
-  dim3 block1(TILE, ROWS);
-  dim3 grid1((nx + TILE - 1) / TILE);
-  dim3 block2(BS2);
-  dim3 grid2((ny + BS2 - 1) / BS2);
-
   /* CUDA events to time the kernels alone */
-  cudaEvent_t k_start, k_stop;
+  cudaEvent_t k_start, k_mid, k_stop;
   gpuErrchk(cudaEventCreate(&k_start));
+  gpuErrchk(cudaEventCreate(&k_mid));
   gpuErrchk(cudaEventCreate(&k_stop));
 
-  /* The PolyBench time includes transfers + kernels */
-  polybench_start_instruments;
+  /* --------------------- DEVICE: CUDA, no transposition ----------------- */
+  {
+    /* Launch configuration:
+       kernel1 -> one 32x8 block every TILE rows of A
+       kernel2 -> one thread per column, blocks of BS2 threads */
+    dim3 block1(TILE, ROWS);
+    dim3 grid1((nx + TILE - 1) / TILE);
+    dim3 block2(BS2);
+    dim3 grid2((ny + BS2 - 1) / BS2);
 
-  /* Host -> device */
-  gpuErrchk(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
-  gpuErrchk(cudaMemcpy(d_x, h_x, ny * sizeof(DATA_TYPE), cudaMemcpyHostToDevice));
+    /* The PolyBench time includes transfers + kernels */
+    polybench_start_instruments;
 
-  /* The two kernels are on the same (default) stream: kernel2 starts only
-     after kernel1 has completed tmp, without explicit synchronization */
-  gpuErrchk(cudaEventRecord(k_start));
-  atax_kernel1<<<grid1, block1>>>(nx, ny, d_A, d_x, d_tmp);
-  gpuErrchk(cudaPeekAtLastError());
-  atax_kernel2<<<grid2, block2>>>(nx, ny, d_A, d_tmp, d_y);
-  gpuErrchk(cudaPeekAtLastError());
-  gpuErrchk(cudaEventRecord(k_stop));
+    /* Host -> device */
+    gpuErrchk(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(d_x, h_x, ny * sizeof(DATA_TYPE), cudaMemcpyHostToDevice));
 
-  /* Device -> host (cudaMemcpy is blocking: it also waits for the kernels) */
-  gpuErrchk(cudaMemcpy(h_y, d_y, ny * sizeof(DATA_TYPE), cudaMemcpyDeviceToHost));
+    /* The two kernels are on the same (default) stream: kernel2 starts only
+       after kernel1 has completed tmp, without explicit synchronization */
+    gpuErrchk(cudaEventRecord(k_start));
+    atax_kernel1<<<grid1, block1>>>(nx, ny, d_A, d_x, d_tmp);
+    gpuErrchk(cudaPeekAtLastError());
+    atax_kernel2<<<grid2, block2>>>(nx, ny, d_A, d_tmp, d_y);
+    gpuErrchk(cudaPeekAtLastError());
+    gpuErrchk(cudaEventRecord(k_stop));
 
-  polybench_stop_instruments;
+    /* Device -> host (cudaMemcpy is blocking: it also waits for the kernels) */
+    gpuErrchk(cudaMemcpy(h_y, d_y, ny * sizeof(DATA_TYPE), cudaMemcpyDeviceToHost));
 
-  /* Kernel-only time (the events are already complete after the blocking copy) */
-  float k_ms;
-  gpuErrchk(cudaEventSynchronize(k_stop));
-  gpuErrchk(cudaEventElapsedTime(&k_ms, k_start, k_stop));
+    polybench_stop_instruments;
 
-  printf("[DEVICE (GPU) CUDA total  ] time (s): ");
-  polybench_print_instruments;
-  printf("[DEVICE (GPU) CUDA kernels] time (s): %0.6f\n", k_ms * 1.0e-3);
-  check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_gpu));
-  printf("\n");
+    /* Kernel-only time (the events are already complete after the blocking copy) */
+    float k_ms;
+    gpuErrchk(cudaEventSynchronize(k_stop));
+    gpuErrchk(cudaEventElapsedTime(&k_ms, k_start, k_stop));
+
+    printf("[DEVICE (GPU) CUDA total         ] time (s): ");
+    polybench_print_instruments;
+    printf("[DEVICE (GPU) CUDA kernels       ] time (s): %0.6f\n", k_ms * 1.0e-3);
+    check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_gpu));
+    printf("\n");
+  }
+
+  /* -------------------- DEVICE: CUDA with transposition ----------------- */
+  {
+    /* Launch configuration:
+       transpose -> one 32x8 block per 32x32 tile of A
+       gemv_t    -> one thread per output element, blocks of BS2 threads */
+    dim3 blockT(TILE, ROWS);
+    dim3 gridT((ny + TILE - 1) / TILE, (nx + TILE - 1) / TILE);
+    dim3 blockV(BS2);
+    dim3 gridV1((nx + BS2 - 1) / BS2);  /* tmp has nx elements */
+    dim3 gridV2((ny + BS2 - 1) / BS2);  /* y   has ny elements */
+
+    /* Clear the output buffers, so this version cannot "pass" by reusing
+       the results left on the device by version 4 */
+    gpuErrchk(cudaMemset(d_tmp, 0, nx * sizeof(DATA_TYPE)));
+    gpuErrchk(cudaMemset(d_y,   0, ny * sizeof(DATA_TYPE)));
+
+    /* The PolyBench time includes transfers + kernels; A and x are copied
+       again so that both GPU versions are measured in the same way */
+    polybench_start_instruments;
+
+    gpuErrchk(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(d_x, h_x, ny * sizeof(DATA_TYPE), cudaMemcpyHostToDevice));
+
+    gpuErrchk(cudaEventRecord(k_start));
+    transpose_kernel<<<gridT, blockT>>>(nx, ny, d_A, d_At);
+    gpuErrchk(cudaPeekAtLastError());
+    gpuErrchk(cudaEventRecord(k_mid));
+    gemv_t_kernel<<<gridV1, blockV>>>(ny, nx, d_At, d_x, d_tmp);  /* tmp = A * x     */
+    gpuErrchk(cudaPeekAtLastError());
+    gemv_t_kernel<<<gridV2, blockV>>>(nx, ny, d_A, d_tmp, d_y);   /* y = A^T * tmp   */
+    gpuErrchk(cudaPeekAtLastError());
+    gpuErrchk(cudaEventRecord(k_stop));
+
+    gpuErrchk(cudaMemcpy(h_y_t, d_y, ny * sizeof(DATA_TYPE), cudaMemcpyDeviceToHost));
+
+    polybench_stop_instruments;
+
+    float t_tr, t_mv;
+    gpuErrchk(cudaEventSynchronize(k_stop));
+    gpuErrchk(cudaEventElapsedTime(&t_tr, k_start, k_mid));
+    gpuErrchk(cudaEventElapsedTime(&t_mv, k_mid, k_stop));
+
+    printf("[DEVICE (GPU) CUDA transp. total ] time (s): ");
+    polybench_print_instruments;
+    printf("[DEVICE (GPU) CUDA transp. kernels] time (s): %0.6f\n", (t_tr + t_mv) * 1.0e-3);
+    printf("    of which transposition        time (s): %0.6f\n", t_tr * 1.0e-3);
+    printf("    of which two products         time (s): %0.6f\n", t_mv * 1.0e-3);
+    check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_gpu_t));
+    printf("\n");
+  }
 
   /* Prevent dead-code elimination. All live-out data must be printed
      by the function call in argument. */
   polybench_prevent_dce(print_array(ny, POLYBENCH_ARRAY(y_seq)));
   polybench_prevent_dce(print_array(ny, POLYBENCH_ARRAY(y_omp)));
+  polybench_prevent_dce(print_array(ny, POLYBENCH_ARRAY(y_omp_t)));
   polybench_prevent_dce(print_array(ny, POLYBENCH_ARRAY(y_gpu)));
+  polybench_prevent_dce(print_array(ny, POLYBENCH_ARRAY(y_gpu_t)));
 
   /* Release resources */
   gpuErrchk(cudaEventDestroy(k_start));
+  gpuErrchk(cudaEventDestroy(k_mid));
   gpuErrchk(cudaEventDestroy(k_stop));
   gpuErrchk(cudaFree(d_A));
+  gpuErrchk(cudaFree(d_At));
   gpuErrchk(cudaFree(d_x));
   gpuErrchk(cudaFree(d_y));
   gpuErrchk(cudaFree(d_tmp));
@@ -401,13 +652,17 @@ int main(int argc, char **argv)
   gpuErrchk(cudaHostUnregister(h_A));
   gpuErrchk(cudaHostUnregister(h_x));
   gpuErrchk(cudaHostUnregister(h_y));
+  gpuErrchk(cudaHostUnregister(h_y_t));
 #endif
   POLYBENCH_FREE_ARRAY(A);
+  POLYBENCH_FREE_ARRAY(At);
   POLYBENCH_FREE_ARRAY(x);
   POLYBENCH_FREE_ARRAY(tmp);
   POLYBENCH_FREE_ARRAY(y_seq);
   POLYBENCH_FREE_ARRAY(y_omp);
+  POLYBENCH_FREE_ARRAY(y_omp_t);
   POLYBENCH_FREE_ARRAY(y_gpu);
+  POLYBENCH_FREE_ARRAY(y_gpu_t);
 
   return 0;
 }
