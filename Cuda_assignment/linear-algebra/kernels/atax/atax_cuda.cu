@@ -88,7 +88,7 @@ __global__ void atax_kernel1(int nx, int ny,
   __shared__ DATA_TYPE part[ROWS][TILE];   /* somme parziali per la riduzione finale */
 
   int tx = threadIdx.x, ty = threadIdx.y;
-  int row0 = blockIdx.x * TILE;            /* prima riga di A gestita dal blocco */
+  int row0 = blockIdx.x * TILE;            /* capisce che riga gestire di A*/
   DATA_TYPE sum = 0;                       /* somma parziale della riga row0 + tx */
 
   /* Scorre le colonne di A a passi di TILE */
@@ -96,7 +96,7 @@ __global__ void atax_kernel1(int nx, int ny,
     int col = j0 + tx;
 
     /* Caricamento coalescente del tile: ogni riga di thread (ty) carica
-       TILE/ROWS righe; i bordi fuori matrice sono riempiti con 0 */
+       TILE/ROWS (4) righe; i bordi fuori matrice sono riempiti con 0 */
     for (int r = ty; r < TILE; r += ROWS) {
       int row = row0 + r;
       As[r][tx] = (row < nx && col < ny) ? A[(size_t)row * ny + col] : (DATA_TYPE)0;
