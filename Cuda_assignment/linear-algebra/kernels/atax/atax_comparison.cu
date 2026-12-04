@@ -15,6 +15,7 @@
  * Every result is validated against the reference file with check_reference()
  * (the same validation used by the other atax_*.cu versions).
  *
+ * 
  * OpenMP version with transposition (3)
  * -------------------------------------
  * In atax_A the second product y[j] = sum_i A[i][j] * tmp[i] walks A by
@@ -31,6 +32,7 @@
  * "omp simd reduction". The transposition time is included in the total and
  * is also reported separately.
  *
+ * 
  * CUDA version without transposition (4)
  * --------------------------------------
  *  1) atax_kernel1: tmp = A * x
@@ -51,6 +53,7 @@
  *     BS2 elements into shared memory and re-read in broadcast by all the
  *     threads of the block.
  *
+ * 
  * CUDA version with transposition (5)
  * -----------------------------------
  *  1) transpose_kernel: At = A^T, using TILE x (TILE+1) tiles in shared
@@ -62,20 +65,63 @@
  *  So a single "column" gemv kernel is reused for both products, at the
  *  price of the transposition and of an extra nx*ny buffer on the device.
  *
+ * 
+ * Host <-> device memory modes
+ * ----------------------------
+ * The kernels are exactly the same in every mode: the build flag only changes
+ * how the data are allocated and moved. At most one flag can be given.
+ *
+ *  (default)      Pageable memory. The host arrays come from malloc (through
+ *                 PolyBench), the device buffers from cudaMalloc, and the data
+ *                 are moved with explicit cudaMemcpy calls, which are part of
+ *                 the timed region.
+ *
+ *  -DUSE_PINNED   Pinned memory. Like the default, but the host buffers that
+ *                 are copied are page-locked with cudaHostRegister, so the
+ *                 driver does not need a staging copy. The registration is
+ *                 done after the three HOST versions have run, so their times
+ *                 are not affected. On the Jetson, where CPU and GPU share
+ *                 the same DRAM, the gain can be small.
+ *
+ *  -DUSE_MANAGED  Managed (unified) memory. A, x and the two GPU result
+ *                 vectors (y_gpu, y_gpu_t) are allocated with
+ *                 cudaMallocManaged: the same pointer is valid on host and
+ *                 device and there are no cudaMemcpy calls. The device-only
+ *                 buffers (d_tmp, d_At) stay plain cudaMalloc, since the host
+ *                 never needs them. Things to keep in mind when reading the
+ *                 results:
+ *                  - A and x are managed from the very beginning, so the three
+ *                    HOST versions also read them from managed memory: their
+ *                    times can differ from the other modes (an effect of the
+ *                    mode, not only noise);
+ *                  - the Jetson Nano (Maxwell) has no page-fault based
+ *                    migration: the host must not touch managed data while a
+ *                    kernel is running, so every GPU version calls
+ *                    cudaDeviceSynchronize() before stopping the timer;
+ *                  - any one-time cost of making the managed data visible to
+ *                    the GPU falls on the first GPU version that uses them
+ *                    (version 4), so versions 4 and 5 are not perfectly
+ *                    symmetric in this mode.
+ *
+ * 
  * Timing
  * ------
  * All the times are measured with the PolyBench timers (so the build must
  * define -DPOLYBENCH_TIME), which keeps them comparable with the other
  * atax_*.cu versions. For the GPU versions two numbers are reported:
- *   - total   : host->device copies + kernels + device->host copy
+ *   - total   : everything between the start and the end of the timer:
+ *               host->device copies + kernels + device->host copy (default and
+ *               pinned modes), or kernels + synchronization (managed mode)
  *   - kernels : the kernels only, measured with CUDA events
  * (for version 5 the kernel time is also split into transposition and
  * products).
  *
- * Optional build flag:
- *   -DUSE_PINNED : register the host buffers as pinned memory to speed up
- *                  the host<->device transfers.
+ * Build flags:
+ *   -DPOLYBENCH_TIME  mandatory, enables the PolyBench timers
+ *   -DUSE_PINNED      pinned host memory (see above)
+ *   -DUSE_MANAGED     managed memory (see above)
  */
+
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +152,48 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort =
     if (abort) exit(code);
   }
 }
+
+
+#if defined(USE_PINNED) && defined(USE_MANAGED)
+#error "USE_PINNED and USE_MANAGED are mutually exclusive: choose one memory mode"
+#endif
+
+#if defined(USE_MANAGED) && defined(POLYBENCH_PADDING_FACTOR) && (POLYBENCH_PADDING_FACTOR != 0)
+#error "USE_MANAGED assumes POLYBENCH_PADDING_FACTOR == 0 (flat, unpadded arrays)"
+#endif
+
+/* Name of the memory mode, printed at the beginning of the run */
+#if defined(USE_MANAGED)
+#define MEM_MODE "managed (cudaMallocManaged, no explicit copies)"
+#elif defined(USE_PINNED)
+#define MEM_MODE "pinned (cudaHostRegister + cudaMemcpy)"
+#else
+#define MEM_MODE "pageable (malloc + cudaMalloc + cudaMemcpy)"
+#endif
+
+#ifdef USE_MANAGED
+/* Replace an array declared with the PolyBench macros (malloc) with a buffer
+   in managed memory. A template is used so that it works whatever pointer
+   type the PolyBench macros declare. It is called right after the
+   declarations, before the array is used, so the malloc'ed buffer is never
+   touched. */
+template <typename T>
+static void managed_swap(T *&ptr, size_t bytes)
+{
+  void *p = NULL;
+  free((void *)ptr);
+  gpuErrchk(cudaMallocManaged(&p, bytes));
+  ptr = (T *)p;
+}
+
+/* Release a buffer obtained with managed_swap (it must not go to free()) */
+template <typename T>
+static void managed_free(T *ptr)
+{
+  gpuErrchk(cudaFree((void *)ptr));
+}
+#endif 
+
 
 #define TILE 32   /* side of the A tile (kernel1, transpose) = warp width */
 #define ROWS 8    /* thread rows per block in kernel1 / transpose (32x8 = 256 threads) */
@@ -437,6 +525,9 @@ int main(int argc, char **argv)
   int nx = NX;
   int ny = NY;
 
+  size_t bytesA = (size_t)nx * ny * sizeof(DATA_TYPE);  /* matrix A / At  */
+  size_t bytesY = (size_t)ny * sizeof(DATA_TYPE);       /* vectors x, y   */
+
   /* Host data allocation.
      y_seq, y_omp, y_omp_t, y_gpu and y_gpu_t hold the result of each
      version, so that every one of them can be validated separately; tmp is
@@ -451,6 +542,17 @@ int main(int argc, char **argv)
   POLYBENCH_1D_ARRAY_DECL(y_omp_t, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(y_gpu, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(y_gpu_t, DATA_TYPE, NY, ny);
+
+#ifdef USE_MANAGED
+  /* Managed mode: the arrays that cross the host/device boundary (the input
+    A and x, and the two GPU results) live in managed memory. They are
+    swapped before init_array(), so every access, host or device, uses the
+    managed buffers. */
+  managed_swap(A,       bytesA);
+  managed_swap(x,       bytesY);
+  managed_swap(y_gpu,   bytesY);
+  managed_swap(y_gpu_t, bytesY);
+#endif
 
   /* Initialize array(s). */
   init_array(nx, ny, POLYBENCH_ARRAY(A), POLYBENCH_ARRAY(x));
@@ -510,26 +612,39 @@ int main(int argc, char **argv)
   DATA_TYPE *h_y   = &POLYBENCH_ARRAY(y_gpu)[0];
   DATA_TYPE *h_y_t = &POLYBENCH_ARRAY(y_gpu_t)[0];
 
-  size_t bytesA = (size_t)nx * ny * sizeof(DATA_TYPE);
-
 #ifdef USE_PINNED
   /* Register the host memory as pinned: faster DMA transfers */
   gpuErrchk(cudaHostRegister(h_A,   bytesA, cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_x,   ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_y,   ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_y_t, ny * sizeof(DATA_TYPE), cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_x,   bytesY, cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_y,   bytesY, cudaHostRegisterDefault));
+  gpuErrchk(cudaHostRegister(h_y_t, bytesY, cudaHostRegisterDefault));
 #endif
 
-  /* Device allocation (shared by both GPU versions; d_At is used only by
-     version 5). d_tmp is the intermediate vector and never goes back to the
-     host. Allocation is done before the timers start, as in the original
-     version, so the CUDA context creation is not measured. */
-  DATA_TYPE *d_A, *d_At, *d_x, *d_y, *d_tmp;
-  gpuErrchk(cudaMalloc((void **)&d_A,   bytesA));
+  /* Device pointers used by the kernels.
+     d_At and d_tmp are device-only buffers in every mode (d_At is used only
+     by version 5); d_tmp is the intermediate vector and never goes back to
+     the host.
+     d_A, d_x and the two result pointers depend on the memory mode:
+       - default / pinned: separate device buffers (cudaMalloc); both GPU
+         versions share the same output buffer d_y, so d_y_t == d_y;
+       - managed: the kernels work directly on the managed host arrays, and
+         each version writes its own result array.
+     Allocation is done before the timers start, as in the original version,
+     so the CUDA context creation is not measured. */
+  DATA_TYPE *d_A, *d_At, *d_x, *d_y, *d_y_t, *d_tmp;
   gpuErrchk(cudaMalloc((void **)&d_At,  bytesA));
-  gpuErrchk(cudaMalloc((void **)&d_x,   ny * sizeof(DATA_TYPE)));
-  gpuErrchk(cudaMalloc((void **)&d_y,   ny * sizeof(DATA_TYPE)));
   gpuErrchk(cudaMalloc((void **)&d_tmp, nx * sizeof(DATA_TYPE)));
+#ifdef USE_MANAGED
+  d_A   = h_A;
+  d_x   = h_x;
+  d_y   = h_y;
+  d_y_t = h_y_t;
+#else
+  gpuErrchk(cudaMalloc((void **)&d_A, bytesA));
+  gpuErrchk(cudaMalloc((void **)&d_x, bytesY));
+  gpuErrchk(cudaMalloc((void **)&d_y, bytesY));
+  d_y_t = d_y;
+#endif
 
   /* CUDA events to time the kernels alone */
   cudaEvent_t k_start, k_mid, k_stop;
@@ -547,12 +662,15 @@ int main(int argc, char **argv)
     dim3 block2(BS2);
     dim3 grid2((ny + BS2 - 1) / BS2);
 
-    /* The PolyBench time includes transfers + kernels */
+    /* The PolyBench time includes transfers + kernels (default / pinned) or
+       kernels + synchronization (managed) */
     polybench_start_instruments;
 
+#ifndef USE_MANAGED
     /* Host -> device */
     gpuErrchk(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
-    gpuErrchk(cudaMemcpy(d_x, h_x, ny * sizeof(DATA_TYPE), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(d_x, h_x, bytesY, cudaMemcpyHostToDevice));
+#endif
 
     /* The two kernels are on the same (default) stream: kernel2 starts only
        after kernel1 has completed tmp, without explicit synchronization */
@@ -563,12 +681,18 @@ int main(int argc, char **argv)
     gpuErrchk(cudaPeekAtLastError());
     gpuErrchk(cudaEventRecord(k_stop));
 
+#ifdef USE_MANAGED
+    /* No copy back: wait for the kernels, after which the host can read the
+       managed result (it must not touch managed data while the GPU works) */
+    gpuErrchk(cudaDeviceSynchronize());
+#else
     /* Device -> host (cudaMemcpy is blocking: it also waits for the kernels) */
-    gpuErrchk(cudaMemcpy(h_y, d_y, ny * sizeof(DATA_TYPE), cudaMemcpyDeviceToHost));
+    gpuErrchk(cudaMemcpy(h_y, d_y, bytesY, cudaMemcpyDeviceToHost));
+#endif
 
     polybench_stop_instruments;
 
-    /* Kernel-only time (the events are already complete after the blocking copy) */
+    /* Kernel-only time (the events are already complete at this point) */
     float k_ms;
     gpuErrchk(cudaEventSynchronize(k_stop));
     gpuErrchk(cudaEventElapsedTime(&k_ms, k_start, k_stop));
@@ -592,16 +716,21 @@ int main(int argc, char **argv)
     dim3 gridV2((ny + BS2 - 1) / BS2);  /* y   has ny elements */
 
     /* Clear the output buffers, so this version cannot "pass" by reusing
-       the results left on the device by version 4 */
+       the results left by version 4 (d_tmp is always reused; d_y_t is the
+       same buffer as d_y in default / pinned mode) */
     gpuErrchk(cudaMemset(d_tmp, 0, nx * sizeof(DATA_TYPE)));
-    gpuErrchk(cudaMemset(d_y,   0, ny * sizeof(DATA_TYPE)));
+    gpuErrchk(cudaMemset(d_y_t, 0, bytesY));
 
-    /* The PolyBench time includes transfers + kernels; A and x are copied
-       again so that both GPU versions are measured in the same way */
+    /* The PolyBench time includes transfers + kernels (default / pinned) or
+       kernels + synchronization (managed). In default / pinned mode A and x
+       are copied again so that both GPU versions are measured in the same
+       way; in managed mode there is nothing to copy. */
     polybench_start_instruments;
 
+#ifndef USE_MANAGED
     gpuErrchk(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
-    gpuErrchk(cudaMemcpy(d_x, h_x, ny * sizeof(DATA_TYPE), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(d_x, h_x, bytesY, cudaMemcpyHostToDevice));
+#endif
 
     gpuErrchk(cudaEventRecord(k_start));
     transpose_kernel<<<gridT, blockT>>>(nx, ny, d_A, d_At);
@@ -609,11 +738,16 @@ int main(int argc, char **argv)
     gpuErrchk(cudaEventRecord(k_mid));
     gemv_t_kernel<<<gridV1, blockV>>>(ny, nx, d_At, d_x, d_tmp);  /* tmp = A * x     */
     gpuErrchk(cudaPeekAtLastError());
-    gemv_t_kernel<<<gridV2, blockV>>>(nx, ny, d_A, d_tmp, d_y);   /* y = A^T * tmp   */
+    gemv_t_kernel<<<gridV2, blockV>>>(nx, ny, d_A, d_tmp, d_y_t); /* y = A^T * tmp   */
     gpuErrchk(cudaPeekAtLastError());
     gpuErrchk(cudaEventRecord(k_stop));
 
-    gpuErrchk(cudaMemcpy(h_y_t, d_y, ny * sizeof(DATA_TYPE), cudaMemcpyDeviceToHost));
+#ifdef USE_MANAGED
+    /* No copy back: wait for the kernels before the host reads y_gpu_t */
+    gpuErrchk(cudaDeviceSynchronize());
+#else
+    gpuErrchk(cudaMemcpy(h_y_t, d_y_t, bytesY, cudaMemcpyDeviceToHost));
+#endif
 
     polybench_stop_instruments;
 
@@ -643,26 +777,37 @@ int main(int argc, char **argv)
   gpuErrchk(cudaEventDestroy(k_start));
   gpuErrchk(cudaEventDestroy(k_mid));
   gpuErrchk(cudaEventDestroy(k_stop));
-  gpuErrchk(cudaFree(d_A));
   gpuErrchk(cudaFree(d_At));
+  gpuErrchk(cudaFree(d_tmp));
+#ifndef USE_MANAGED
+  /* In managed mode d_A, d_x, d_y, d_y_t are the managed arrays, released
+     below with managed_free */
+  gpuErrchk(cudaFree(d_A));
   gpuErrchk(cudaFree(d_x));
   gpuErrchk(cudaFree(d_y));
-  gpuErrchk(cudaFree(d_tmp));
+#endif
 #ifdef USE_PINNED
   gpuErrchk(cudaHostUnregister(h_A));
   gpuErrchk(cudaHostUnregister(h_x));
   gpuErrchk(cudaHostUnregister(h_y));
   gpuErrchk(cudaHostUnregister(h_y_t));
 #endif
+#ifdef USE_MANAGED
+  managed_free(A);
+  managed_free(x);
+  managed_free(y_gpu);
+  managed_free(y_gpu_t);
+#else
   POLYBENCH_FREE_ARRAY(A);
-  POLYBENCH_FREE_ARRAY(At);
   POLYBENCH_FREE_ARRAY(x);
+  POLYBENCH_FREE_ARRAY(y_gpu);
+  POLYBENCH_FREE_ARRAY(y_gpu_t);
+#endif
+  POLYBENCH_FREE_ARRAY(At);
   POLYBENCH_FREE_ARRAY(tmp);
   POLYBENCH_FREE_ARRAY(y_seq);
   POLYBENCH_FREE_ARRAY(y_omp);
   POLYBENCH_FREE_ARRAY(y_omp_t);
-  POLYBENCH_FREE_ARRAY(y_gpu);
-  POLYBENCH_FREE_ARRAY(y_gpu_t);
 
   return 0;
 }

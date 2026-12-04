@@ -1,4 +1,4 @@
-IMPL ?= atax_seq.cu
+IMPL ?= atax.cu
 EXTRA_SRC = atax_validation.c
 EXTRA_HEADERS = atax_validation.h
 
