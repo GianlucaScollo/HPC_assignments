@@ -90,6 +90,7 @@ int main(int argc, char **argv)
 
   /* Stop and print timer. */
   polybench_stop_instruments;
+  printf("[HOST (CPU) sequential] time (s): ");
   polybench_print_instruments;
 
   /* Prevent dead-code elimination. All live-out data must be printed
