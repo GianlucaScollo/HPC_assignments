@@ -105,6 +105,7 @@ int main(int argc, char **argv)
 
   /* Stop and print timer. */
   polybench_stop_instruments;
+  printf("[HOST (CPU) sequential] time (s): ");
   polybench_print_instruments;
   
   //save_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y));

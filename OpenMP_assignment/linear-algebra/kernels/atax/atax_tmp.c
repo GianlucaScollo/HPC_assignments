@@ -115,6 +115,7 @@ int main(int argc, char **argv)
 
   /* Stop and print timer. */
   polybench_stop_instruments;
+  printf("[HOST (CPU) OpenMP] time (s): ");
   polybench_print_instruments;
   
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y));
