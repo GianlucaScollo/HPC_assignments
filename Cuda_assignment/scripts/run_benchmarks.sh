@@ -8,7 +8,7 @@ set -euo pipefail
 # executable, so there is only one implementation to build. It is built and
 # run three times for every dataset, once per host<->device memory mode:
 #   - default      pageable host memory + cudaMalloc + cudaMemcpy
-#   - pinned       -DUSE_PINNED: host buffers page-locked (cudaHostRegister)
+#   - pinned       -DUSE_PINNED: host buffers page-locked (cudaMallocHost)
 #   - managed      -DUSE_MANAGED: unified memory (cudaMallocManaged), no copies
 # Each memory mode is written to its own log file, so that the results can be
 # compared side by side. The three modes are run back to back for each
@@ -16,9 +16,9 @@ set -euo pipefail
 # in time and are less affected by drifts of the machine state.
 #
 # How to read the logs against each other:
-#   - default vs pinned:  only the GPU "total" times should change (transfers).
-#                         The HOST times and the GPU "kernels" times should be
-#                         the same, so any difference there is measurement noise.
+#   - default vs pinned:  the GPU "total" times change (DMA transfers without
+#                         staging copies), and the HOST times may differ slightly
+#                         because A and x live in page-locked memory from the start.
 #   - default vs managed: the GPU "total" times change, and the HOST times may
 #                         change too, because in managed mode A and x are
 #                         allocated in managed memory from the beginning and the
@@ -45,7 +45,7 @@ DATASETS=(
 # Memory modes: name used in the log file name, and extra compiler flags
 MODE_NAMES=("default" "pinned"       "managed")
 MODE_FLAGS=(""        "-DUSE_PINNED" "-DUSE_MANAGED")
-MODE_DESCS=("pageable host memory" "page-locked (cudaHostRegister)" "unified memory (cudaMallocManaged)")
+MODE_DESCS=("pageable host memory" "page-locked (cudaMallocHost)" "unified memory (cudaMallocManaged)")
 
 REPS="${REPS:-1}"
 if ! [[ "${REPS}" =~ ^[1-9][0-9]*$ ]]; then
@@ -125,7 +125,7 @@ for dataset in "${DATASETS[@]}"; do
             fi
         else
             echo "${build_out}" | tee -a "${log}"
-            echo "!!! BUILD FAILED: ${dataset}" | tee -a "${log}"
+            echo "!!! BUILD FAILED: ${dataset} (${MODE_NAMES[$m]})" | tee -a "${log}"
             FAILED=$((FAILED + 1))
             echo | tee -a "${log}"
             continue

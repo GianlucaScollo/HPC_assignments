@@ -12,8 +12,7 @@
  *  5) DEVICE (GPU) CUDA + transposition    - tiled transposition kernel + two
  *                                            gemv kernels (atax_t)
  *
- * Every result is validated against the reference file with check_reference()
- * (the same validation used by the other atax_*.cu versions).
+ * Every result is validated against the reference file with check_reference().
  *
  * 
  * OpenMP version with transposition (3)
@@ -22,41 +21,41 @@
  * columns: every access jumps ny elements ahead, so cache lines are used
  * badly and the hardware prefetcher cannot help. Here A is first transposed
  * into At (ny x nx) with a blocked (tiled) algorithm: the matrix is split in
- * HTB x HTB blocks, small enough that the source block and the destination
+ * HOST_TILE_DIM x HOST_TILE_DIM blocks, small enough that the source block and the destination
  * block both stay in L1/L2 cache, so neither the reads nor the writes thrash
  * the cache. The blocks are distributed among the threads (collapse(2)).
  * After that:
  *   - tmp[i] = sum_j A[i][j]  * x[j]    -> row i of A,  contiguous
  *   - y[j]   = sum_i At[j][i] * tmp[i]  -> row j of At, contiguous
- * Both inner loops are unit-stride dot products, vectorized with
- * "omp simd reduction". The transposition time is included in the total and
- * is also reported separately.
+ * Both inner loops are unit-stride dot products (allowing automatic
+ * vectorization by the compiler). The transposition time is included in the
+ * total and is also reported separately.
  *
  * 
  * CUDA version without transposition (4)
  * --------------------------------------
  *  1) atax_kernel1: tmp = A * x
- *     Each block (TILE x ROWS = 32 x 8 threads) computes TILE = 32 rows of
- *     tmp. The matrix is traversed in TILE x TILE tiles loaded into shared
+ *     Each block (TILE_DIM x BLOCK_ROWS = 32 x 8 threads) computes TILE_DIM = 32 rows of
+ *     tmp. The matrix is traversed in TILE_DIM x TILE_DIM tiles loaded into shared
  *     memory with coalesced reads (consecutive threads read consecutive
  *     columns of the same row). In the product, each row of the tile is
- *     handled by a column of threads (tx), and the ROWS thread rows (ty)
+ *     handled by a column of threads (tx), and the BLOCK_ROWS thread rows (ty)
  *     split the columns of the tile among themselves. The shared memory
- *     padding (TILE + 1) avoids bank conflicts in the "transposed" access
- *     As[tx][c]. At the end, the ROWS partial sums of each row are reduced
+ *     padding (TILE_DIM + 1) avoids bank conflicts in the "transposed" access
+ *     As[tx][c]. At the end, the BLOCK_ROWS partial sums of each row are reduced
  *     in shared memory.
  *
  *  2) atax_kernel2: y = A^T * tmp
  *     One thread per element y[j] (i.e. per column of A). Consecutive
  *     threads read A[i][j] with consecutive j: the accesses are coalesced
  *     without having to transpose A. The vector tmp is loaded in chunks of
- *     BS2 elements into shared memory and re-read in broadcast by all the
+ *     BLOCK_SIZE_1D elements into shared memory and re-read in broadcast by all the
  *     threads of the block.
  *
  * 
  * CUDA version with transposition (5)
  * -----------------------------------
- *  1) transpose_kernel: At = A^T, using TILE x (TILE+1) tiles in shared
+ *  1) transpose_kernel: At = A^T, using TILE_DIM x (TILE_DIM+1) tiles in shared
  *     memory, so that both the read of A and the write of At are coalesced.
  *  2) gemv_t_kernel(At, x) -> tmp: out[c] = sum_r M[r][c] * v[r], one thread
  *     per column. With M = At, column c of At is row c of A, so this gives
@@ -77,11 +76,11 @@
  *                 the timed region.
  *
  *  -DUSE_PINNED   Pinned memory. Like the default, but the host buffers that
- *                 are copied are page-locked with cudaHostRegister, so the
- *                 driver does not need a staging copy. The registration is
- *                 done after the three HOST versions have run, so their times
- *                 are not affected. On the Jetson, where CPU and GPU share
- *                 the same DRAM, the gain can be small.
+ *                 are copied (A, x, y_gpu, y_gpu_t) are allocated in page-locked
+ *                 memory with cudaMallocHost from the very beginning (via
+ *                 pinned_swap), so the driver does not need a staging copy and
+ *                 the HOST versions also read from pinned memory. Unlike
+ *                 cudaHostRegister, cudaMallocHost is supported on Jetson.
  *
  *  -DUSE_MANAGED  Managed (unified) memory. A, x and the two GPU result
  *                 vectors (y_gpu, y_gpu_t) are allocated with
@@ -144,7 +143,7 @@
 #endif
 
 /* CUDA error checking: prints file/line and exits on error */
-#define gpuErrchk(ans) { gpuAssert((ans), __FILE__, __LINE__); }
+#define gpuErrchk(ans) do { gpuAssert((ans), __FILE__, __LINE__); } while (0)
 inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort = true)
 {
   if (code != cudaSuccess) {
@@ -158,15 +157,15 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort =
 #error "USE_PINNED and USE_MANAGED are mutually exclusive: choose one memory mode"
 #endif
 
-#if defined(USE_MANAGED) && defined(POLYBENCH_PADDING_FACTOR) && (POLYBENCH_PADDING_FACTOR != 0)
-#error "USE_MANAGED assumes POLYBENCH_PADDING_FACTOR == 0 (flat, unpadded arrays)"
+#if (defined(USE_MANAGED) || defined(USE_PINNED)) && defined(POLYBENCH_PADDING_FACTOR) && (POLYBENCH_PADDING_FACTOR != 0)
+#error "USE_MANAGED and USE_PINNED assume POLYBENCH_PADDING_FACTOR == 0 (flat, unpadded arrays)"
 #endif
 
 /* Name of the memory mode, printed at the beginning of the run */
 #if defined(USE_MANAGED)
 #define MEM_MODE "managed (cudaMallocManaged, no explicit copies)"
 #elif defined(USE_PINNED)
-#define MEM_MODE "pinned (cudaHostRegister + cudaMemcpy)"
+#define MEM_MODE "pinned (cudaMallocHost + cudaMemcpy)"
 #else
 #define MEM_MODE "pageable (malloc + cudaMalloc + cudaMemcpy)"
 #endif
@@ -181,7 +180,7 @@ template <typename T>
 static void managed_swap(T *&ptr, size_t bytes)
 {
   void *p = NULL;
-  free((void *)ptr);
+  free(ptr);
   gpuErrchk(cudaMallocManaged(&p, bytes));
   ptr = (T *)p;
 }
@@ -190,16 +189,33 @@ static void managed_swap(T *&ptr, size_t bytes)
 template <typename T>
 static void managed_free(T *ptr)
 {
-  gpuErrchk(cudaFree((void *)ptr));
+  gpuErrchk(cudaFree(ptr));
 }
 #endif 
 
+#ifdef USE_PINNED
+/* Replace a PolyBench array (malloc) with a page-locked buffer (cudaMallocHost) */
+template <typename T>
+static void pinned_swap(T *&ptr, size_t bytes)
+{
+  void *p = NULL;
+  free(ptr);
+  gpuErrchk(cudaMallocHost(&p, bytes));
+  ptr = (T *)p;
+}
 
-#define TILE 32   /* side of the A tile (kernel1, transpose) = warp width */
-#define ROWS 8    /* thread rows per block in kernel1 / transpose (32x8 = 256 threads) */
-#define BS2  256  /* threads per block in the gemv kernels and size of the vector chunk in shared memory */
+template <typename T>
+static void pinned_free(T *ptr)
+{
+  gpuErrchk(cudaFreeHost(ptr));
+}
+#endif
 
-#define HTB  32   /* side of the blocks of the host (OpenMP) transposition */
+#define TILE_DIM       32   /* side of the A tile (kernel1, transpose) = warp width */
+#define BLOCK_ROWS     8    /* thread rows per block in kernel1 / transpose (32x8 = 256 threads) */
+#define BLOCK_SIZE_1D  256  /* threads per block in the gemv kernels and size of the vector chunk in shared memory */
+
+#define HOST_TILE_DIM  32   /* side of the blocks of the host (OpenMP) transposition */
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
@@ -310,19 +326,21 @@ static void kernel_atax_omp_t(int nx, int ny,
   double t0 = omp_get_wtime();
   double t1 = t0;
 
-  #pragma omp parallel private(i,j,ii,jj)
+  #pragma omp parallel private(i, j, ii, jj)
   {
-    /* Step 1: At = A^T, block by block.
-       Each (ii, jj) block is an independent unit of work; collapse(2)
-       distributes all the blocks of the matrix among the threads.
-       Inside a block, the HTB rows of A being read and the HTB rows of At
-       being written all fit in cache at the same time. */
-    #pragma omp for collapse(2) schedule(static)
-    for (ii = 0; ii < _PB_NX; ii += HTB)
-      for (jj = 0; jj < _PB_NY; jj += HTB)
+    /* 
+      Step 1: At = A^T, block by block.
+      Each (ii, jj) block is an independent unit of work; collapse(2) distributes 
+      all the blocks of the matrix among the threads. Inside a block, the 
+      HOST_TILE_DIM rows of A being read and the HOST_TILE_DIM rows of At 
+      being written all fit in cache at the same time. 
+    */
+    #pragma omp for collapse(2)
+    for (ii = 0; ii < _PB_NX; ii += HOST_TILE_DIM)
+      for (jj = 0; jj < _PB_NY; jj += HOST_TILE_DIM)
       {
-        int imax = MIN(ii + HTB, _PB_NX);
-        int jmax = MIN(jj + HTB, _PB_NY);
+        int imax = MIN(ii + HOST_TILE_DIM, _PB_NX);
+        int jmax = MIN(jj + HOST_TILE_DIM, _PB_NY);
         for (i = ii; i < imax; i++)
           for (j = jj; j < jmax; j++)
             At[j][i] = A[i][j];
@@ -332,28 +350,23 @@ static void kernel_atax_omp_t(int nx, int ny,
     #pragma omp master
     t1 = omp_get_wtime();
 
-    /* Step 2: tmp = A * x. Row i of A is contiguous: unit-stride dot product */
-    #pragma omp for schedule(static)
+    /* Step 2: tmp = A * x (row-wise access on A) */
+    #pragma omp for
     for (i = 0; i < _PB_NX; i++)
     {
-      DATA_TYPE s = 0;
-      #pragma omp simd reduction(+:s)
+      tmp[i] = 0;
       for (j = 0; j < _PB_NY; j++)
-        s += A[i][j] * x[j];
-      tmp[i] = s;
+        tmp[i] += A[i][j] * x[j];
     }
     /* implicit barrier: tmp is complete */
 
-    /* Step 3: y = A^T * tmp = At * tmp. Row j of At (= column j of A) is
-       now contiguous too: no more strided accesses */
-    #pragma omp for schedule(static)
+    /* Step 3: y = At * tmp (row-wise access on At, contiguous in memory) */
+    #pragma omp for
     for (j = 0; j < _PB_NY; j++)
     {
-      DATA_TYPE s = 0;
-      #pragma omp simd reduction(+:s)
+      y[j] = 0;
       for (i = 0; i < _PB_NX; i++)
-        s += At[j][i] * tmp[i];
-      y[j] = s;
+        y[j] += At[j][i] * tmp[i];
     }
   }
 
@@ -366,87 +379,99 @@ static void kernel_atax_omp_t(int nx, int ny,
 
 /*
  * Kernel 1: tmp = A * x
- * Block of TILE x ROWS threads; block blockIdx.x computes the rows
- * [row0, row0 + TILE) of tmp.
+ * Block size: TILE_DIM x BLOCK_ROWS (32 x 8 = 256 threads).
+ * Each block computes TILE_DIM consecutive elements of tmp starting at row0.
+ *
+ * Key design detail (role swap of tx):
+ * - During global->shared loads, tx indexes COLUMNS so memory reads are coalesced.
+ * - During dot-product accumulation, tx indexes ROWS of the tile so each
+ *   column of threads computes one output row tmp[row0 + tx] without bank conflicts.
  */
 __global__ void atax_kernel1(int nx, int ny,
                              const DATA_TYPE *__restrict__ A,
                              const DATA_TYPE *__restrict__ x,
                              DATA_TYPE *__restrict__ tmp)
 {
-  __shared__ DATA_TYPE As[TILE][TILE + 1]; /* tile of A; +1 padding against bank conflicts */
-  __shared__ DATA_TYPE xs[TILE];           /* slice of x matching the columns of the tile */
-  __shared__ DATA_TYPE part[ROWS][TILE];   /* partial sums for the final reduction */
+  __shared__ DATA_TYPE As[TILE_DIM][TILE_DIM + 1];  /* tile of A; +1 padding avoids shared-memory bank conflicts */
+  __shared__ DATA_TYPE xs[TILE_DIM];                /* chunk of x matching the current tile columns */
+  __shared__ DATA_TYPE part[BLOCK_ROWS][TILE_DIM];  /* partial sums per row before final reduction */
 
-  int tx = threadIdx.x, ty = threadIdx.y;
-  int row0 = blockIdx.x * TILE;            /* first row of A handled by this block */
-  DATA_TYPE sum = 0;                       /* partial sum for row row0 + tx */
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int row0 = blockIdx.x * TILE_DIM; /* first output row handled by this block */
 
-  /* Walk the columns of A in steps of TILE */
-  for (int j0 = 0; j0 < ny; j0 += TILE) {
-    int col = j0 + tx;
+  DATA_TYPE partial_sum = 0; /* accumulates row (row0 + tx) for columns ty, ty+8, ... */
 
-    /* Coalesced tile load: each thread row (ty) loads TILE/ROWS (4) rows;
-       the borders outside the matrix are filled with 0 */
-    for (int r = ty; r < TILE; r += ROWS) {
-      int row = row0 + r;
-      As[r][tx] = (row < nx && col < ny) ? A[(size_t)row * ny + col] : (DATA_TYPE)0;
+  /* Walk across columns of A in tiles of width TILE_DIM */
+  for (int col0 = 0; col0 < ny; col0 += TILE_DIM) {
+    int global_col = col0 + tx;
+
+    /* 1. Coalesced load of a TILE_DIM x TILE_DIM tile of A (each warp reads a row) */
+    for (int tile_r = ty; tile_r < TILE_DIM; tile_r += BLOCK_ROWS) {
+      int global_row = row0 + tile_r;
+      As[tile_r][tx] = (global_row < nx && global_col < ny)
+                           ? A[(size_t)global_row * ny + global_col]
+                           : (DATA_TYPE)0;
     }
-    /* The first thread row loads the segment of x */
-    if (ty == 0)
-      xs[tx] = (col < ny) ? x[col] : (DATA_TYPE)0;
-    __syncthreads();  /* tile and xs complete before the computation */
 
-    /* Thread (tx, ty) accumulates, for row tx, the columns ty, ty+ROWS, ...
-       Access As[tx][c]: thanks to the padding the 32 threads of a warp hit
-       different banks; xs[c] is read in broadcast */
-    for (int c = ty; c < TILE; c += ROWS)
-      sum += As[tx][c] * xs[c];
-    __syncthreads();  /* nobody overwrites the tile until everyone is done */
+    /* Load the matching slice of vector x (only the first row of threads is needed) */
+    if (ty == 0)
+      xs[tx] = (global_col < ny) ? x[global_col] : (DATA_TYPE)0;
+
+    __syncthreads(); /* tile and xs complete before the computation */
+
+    /* 2. Partial dot product: thread (tx, ty) sums columns ty, ty+BLOCK_ROWS, ... of tile row tx */
+    int tile_row = tx;
+    for (int tile_c = ty; tile_c < TILE_DIM; tile_c += BLOCK_ROWS)
+      partial_sum += As[tile_row][tile_c] * xs[tile_c];
+
+    __syncthreads(); /* nobody overwrites the tile until everyone is done */
   }
 
-  /* Reduction: for each row tx, sum the ROWS partial contributions */
-  part[ty][tx] = sum;
+  /* 3. Reduce the BLOCK_ROWS partial sums for each row tx and write tmp[row0 + tx] */
+  part[ty][tx] = partial_sum;
   __syncthreads();
+
   if (ty == 0) {
-    DATA_TYPE s = 0;
-    for (int k = 0; k < ROWS; k++)
-      s += part[k][tx];
-    int row = row0 + tx;
-    if (row < nx)
-      tmp[row] = s;  /* coalesced write of the result */
+    DATA_TYPE row_sum = 0;
+    for (int k = 0; k < BLOCK_ROWS; k++)
+      row_sum += part[k][tx];
+
+    int out_row = row0 + tx;
+    if (out_row < nx)
+      tmp[out_row] = row_sum; /* coalesced write of the result */
   }
 }
 
 /*
  * Kernel 2: y = A^T * tmp
- * One thread per column j of A: y[j] = sum_i A[i][j] * tmp[i].
+ * 1D grid of BLOCK_SIZE_1D threads: one thread per column j of A.
+ * Consecutive threads read consecutive columns j -> coalesced global reads on A.
  */
 __global__ void atax_kernel2(int nx, int ny,
                              const DATA_TYPE *__restrict__ A,
                              const DATA_TYPE *__restrict__ tmp,
                              DATA_TYPE *__restrict__ y)
 {
-  __shared__ DATA_TYPE ts[BS2];  /* chunk of tmp shared by the whole block */
+  __shared__ DATA_TYPE ts[BLOCK_SIZE_1D]; /* chunk of tmp shared by the whole block */
 
-  int j = blockIdx.x * blockDim.x + threadIdx.x;  /* column handled by this thread */
+  int j = blockIdx.x * blockDim.x + threadIdx.x; /* column handled by this thread */
   DATA_TYPE sum = 0;
 
-  /* Walk the rows of A in chunks of BS2 */
-  for (int i0 = 0; i0 < nx; i0 += BS2) {
-    /* Cooperative (coalesced) load of the tmp chunk */
-    int i = i0 + threadIdx.x;
+  /* Walk the rows of A in chunks of BLOCK_SIZE_1D */
+  for (int row0 = 0; row0 < nx; row0 += BLOCK_SIZE_1D) {
+    /* All threads cooperate in a coalesced load of tmp[row0 ... row0 + BLOCK_SIZE_1D - 1] */
+    int i = row0 + threadIdx.x;
     ts[threadIdx.x] = (i < nx) ? tmp[i] : (DATA_TYPE)0;
     __syncthreads();
 
-    /* Accumulation: A[i0+k][j] is coalesced along j, ts[k] is a broadcast.
-       The j < ny check comes after the load so that every thread takes part
-       in __syncthreads() */
-    int lim = min(BS2, nx - i0);
-    if (j < ny)
-      for (int k = 0; k < lim; k++)
-        sum += A[(size_t)(i0 + k) * ny + j] * ts[k];
-    __syncthreads();  /* ts can be overwritten only after it has been used */
+    /* Accumulate A[row0 + k][j] * ts[k]; keep j < ny inside so all threads hit __syncthreads() */
+    int valid_rows = min(BLOCK_SIZE_1D, nx - row0);
+    if (j < ny) {
+      for (int k = 0; k < valid_rows; k++)
+        sum += A[(size_t)(row0 + k) * ny + j] * ts[k];
+    }
+    __syncthreads(); /* ts can be overwritten only after it has been used */
   }
 
   if (j < ny)
@@ -458,61 +483,66 @@ __global__ void atax_kernel2(int nx, int ny,
 /* ------------------------------------------------------------------------ */
 
 /*
- * Transposition At = A^T (A is nx x ny, At is ny x nx).
- * Block of TILE x ROWS threads, each block moves one TILE x TILE tile:
- * read of A coalesced along the columns of A, write of At coalesced along
- * the columns of At; the tile in shared memory (with +1 padding) does the
- * "turn" without bank conflicts.
+ * Out-of-place tiled transposition: At = A^T (A is nx x ny, At is ny x nx).
+ * Block size: TILE_DIM x BLOCK_ROWS (32 x 8 threads), moving a TILE_DIM x TILE_DIM tile.
+ * - Global read from A is coalesced along columns of A (threadIdx.x).
+ * - Global write to At is coalesced along columns of At (threadIdx.x).
+ * - Shared memory tile with +1 padding avoids bank conflicts during the transpose.
  */
 __global__ void transpose_kernel(int nx, int ny,
                                  const DATA_TYPE *__restrict__ A,
                                  DATA_TYPE *__restrict__ At)
 {
-  __shared__ DATA_TYPE tile[TILE][TILE + 1];
+  __shared__ DATA_TYPE tile[TILE_DIM][TILE_DIM + 1];
 
-  /* Read: (r, c) in A */
-  int c = blockIdx.x * TILE + threadIdx.x;
-  int r = blockIdx.y * TILE + threadIdx.y;
-  for (int k = 0; k < TILE; k += ROWS)
-    if (c < ny && r + k < nx)
-      tile[threadIdx.y + k][threadIdx.x] = A[(size_t)(r + k) * ny + c];
+  /* 1. Coalesced read from A (nx x ny) into shared memory tile */
+  int in_col = blockIdx.x * TILE_DIM + threadIdx.x;
+  int in_row = blockIdx.y * TILE_DIM + threadIdx.y;
+
+  for (int k = 0; k < TILE_DIM; k += BLOCK_ROWS) {
+    if (in_col < ny && (in_row + k) < nx)
+      tile[threadIdx.y + k][threadIdx.x] = A[(size_t)(in_row + k) * ny + in_col];
+  }
 
   __syncthreads();
 
-  /* Write: the block indices are swapped, (r, c) is now in At */
-  c = blockIdx.y * TILE + threadIdx.x;
-  r = blockIdx.x * TILE + threadIdx.y;
-  for (int k = 0; k < TILE; k += ROWS)
-    if (c < nx && r + k < ny)
-      At[(size_t)(r + k) * nx + c] = tile[threadIdx.x][threadIdx.y + k];
+  /* 2. Coalesced write from transposed tile into At (ny x nx) by swapping block indices */
+  int out_col = blockIdx.y * TILE_DIM + threadIdx.x;
+  int out_row = blockIdx.x * TILE_DIM + threadIdx.y;
+
+  for (int k = 0; k < TILE_DIM; k += BLOCK_ROWS) {
+    if (out_col < nx && (out_row + k) < ny)
+      At[(size_t)(out_row + k) * nx + out_col] = tile[threadIdx.x][threadIdx.y + k];
+  }
 }
 
 /*
- * "Column" gemv: out[c] = sum_r M[r][c] * v[r], M is rows x cols.
- * One thread per column; the accesses M[r][c] are coalesced along c and the
- * vector v is staged in shared memory in chunks of BS2 elements.
- *   M = At (ny x nx), v = x   -> out = tmp = A * x
- *   M = A  (nx x ny), v = tmp -> out = y   = A^T * tmp
+ * Column-wise matrix-vector product: out[c] = sum_r M[r][c] * v[r] (M is rows x cols).
+ * Identical in structure to atax_kernel2: consecutive threads process consecutive
+ * columns c -> coalesced global memory reads on M.
+ *   - Call 1: M = At (ny x nx), v = x   -> out = tmp = A * x
+ *   - Call 2: M = A  (nx x ny), v = tmp -> out = y   = A^T * tmp
  */
 __global__ void gemv_t_kernel(int rows, int cols,
                               const DATA_TYPE *__restrict__ M,
                               const DATA_TYPE *__restrict__ v,
                               DATA_TYPE *__restrict__ out)
 {
-  __shared__ DATA_TYPE vs[BS2];
+  __shared__ DATA_TYPE vs[BLOCK_SIZE_1D];
 
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   DATA_TYPE sum = 0;
 
-  for (int r0 = 0; r0 < rows; r0 += BS2) {
+  for (int r0 = 0; r0 < rows; r0 += BLOCK_SIZE_1D) {
     int r = r0 + threadIdx.x;
     vs[threadIdx.x] = (r < rows) ? v[r] : (DATA_TYPE)0;
     __syncthreads();
 
-    int lim = min(BS2, rows - r0);
-    if (c < cols)
-      for (int k = 0; k < lim; k++)
+    int valid_rows = min(BLOCK_SIZE_1D, rows - r0);
+    if (c < cols) {
+      for (int k = 0; k < valid_rows; k++)
         sum += M[(size_t)(r0 + k) * cols + c] * vs[k];
+    }
     __syncthreads();
   }
 
@@ -527,6 +557,7 @@ int main(int argc, char **argv)
 
   size_t bytesA = (size_t)nx * ny * sizeof(DATA_TYPE);  /* matrix A / At  */
   size_t bytesY = (size_t)ny * sizeof(DATA_TYPE);       /* vectors x, y   */
+  size_t bytesTmp = (size_t)nx * sizeof(DATA_TYPE);     /* vector tmp     */
 
   /* Host data allocation.
      y_seq, y_omp, y_omp_t, y_gpu and y_gpu_t hold the result of each
@@ -543,15 +574,18 @@ int main(int argc, char **argv)
   POLYBENCH_1D_ARRAY_DECL(y_gpu, DATA_TYPE, NY, ny);
   POLYBENCH_1D_ARRAY_DECL(y_gpu_t, DATA_TYPE, NY, ny);
 
-#ifdef USE_MANAGED
-  /* Managed mode: the arrays that cross the host/device boundary (the input
-    A and x, and the two GPU results) live in managed memory. They are
-    swapped before init_array(), so every access, host or device, uses the
-    managed buffers. */
+#if defined(USE_MANAGED)
+  /* Managed mode: A, x and the two GPU result vectors live in unified memory */
   managed_swap(A,       bytesA);
   managed_swap(x,       bytesY);
   managed_swap(y_gpu,   bytesY);
   managed_swap(y_gpu_t, bytesY);
+#elif defined(USE_PINNED)
+  /* Pinned mode: A, x and the two GPU result vectors live in page-locked host memory */
+  pinned_swap(A,       bytesA);
+  pinned_swap(x,       bytesY);
+  pinned_swap(y_gpu,   bytesY);
+  pinned_swap(y_gpu_t, bytesY);
 #endif
 
   /* Initialize array(s). */
@@ -559,6 +593,7 @@ int main(int argc, char **argv)
 
   printf("ATAX: HOST sequential vs HOST OpenMP (with/without transposition) "
          "vs DEVICE CUDA (with/without transposition)\n");
+  printf("Memory mode: %s\n", MEM_MODE);
   printf("OpenMP threads: %d\n\n", omp_get_max_threads());
 
   /* ---------------------------- HOST: sequential ------------------------ */
@@ -612,14 +647,6 @@ int main(int argc, char **argv)
   DATA_TYPE *h_y   = &POLYBENCH_ARRAY(y_gpu)[0];
   DATA_TYPE *h_y_t = &POLYBENCH_ARRAY(y_gpu_t)[0];
 
-#ifdef USE_PINNED
-  /* Register the host memory as pinned: faster DMA transfers */
-  gpuErrchk(cudaHostRegister(h_A,   bytesA, cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_x,   bytesY, cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_y,   bytesY, cudaHostRegisterDefault));
-  gpuErrchk(cudaHostRegister(h_y_t, bytesY, cudaHostRegisterDefault));
-#endif
-
   /* Device pointers used by the kernels.
      d_At and d_tmp are device-only buffers in every mode (d_At is used only
      by version 5); d_tmp is the intermediate vector and never goes back to
@@ -633,7 +660,7 @@ int main(int argc, char **argv)
      so the CUDA context creation is not measured. */
   DATA_TYPE *d_A, *d_At, *d_x, *d_y, *d_y_t, *d_tmp;
   gpuErrchk(cudaMalloc((void **)&d_At,  bytesA));
-  gpuErrchk(cudaMalloc((void **)&d_tmp, nx * sizeof(DATA_TYPE)));
+  gpuErrchk(cudaMalloc((void **)&d_tmp, bytesTmp));
 #ifdef USE_MANAGED
   d_A   = h_A;
   d_x   = h_x;
@@ -655,12 +682,12 @@ int main(int argc, char **argv)
   /* --------------------- DEVICE: CUDA, no transposition ----------------- */
   {
     /* Launch configuration:
-       kernel1 -> one 32x8 block every TILE rows of A
-       kernel2 -> one thread per column, blocks of BS2 threads */
-    dim3 block1(TILE, ROWS);
-    dim3 grid1((nx + TILE - 1) / TILE);
-    dim3 block2(BS2);
-    dim3 grid2((ny + BS2 - 1) / BS2);
+       kernel1 -> one 32x8 block every TILE_DIM rows of A
+       kernel2 -> one thread per column, blocks of BLOCK_SIZE_1D threads */
+    dim3 block1(TILE_DIM, BLOCK_ROWS);
+    dim3 grid1((nx + TILE_DIM - 1) / TILE_DIM);
+    dim3 block2(BLOCK_SIZE_1D);
+    dim3 grid2((ny + BLOCK_SIZE_1D - 1) / BLOCK_SIZE_1D);
 
     /* The PolyBench time includes transfers + kernels (default / pinned) or
        kernels + synchronization (managed) */
@@ -708,17 +735,17 @@ int main(int argc, char **argv)
   {
     /* Launch configuration:
        transpose -> one 32x8 block per 32x32 tile of A
-       gemv_t    -> one thread per output element, blocks of BS2 threads */
-    dim3 blockT(TILE, ROWS);
-    dim3 gridT((ny + TILE - 1) / TILE, (nx + TILE - 1) / TILE);
-    dim3 blockV(BS2);
-    dim3 gridV1((nx + BS2 - 1) / BS2);  /* tmp has nx elements */
-    dim3 gridV2((ny + BS2 - 1) / BS2);  /* y   has ny elements */
+       gemv_t    -> one thread per output element, blocks of BLOCK_SIZE_1D threads */
+    dim3 blockT(TILE_DIM, BLOCK_ROWS);
+    dim3 gridT((ny + TILE_DIM - 1) / TILE_DIM, (nx + TILE_DIM - 1) / TILE_DIM);
+    dim3 blockV(BLOCK_SIZE_1D);
+    dim3 gridV1((nx + BLOCK_SIZE_1D - 1) / BLOCK_SIZE_1D);  /* tmp has nx elements */
+    dim3 gridV2((ny + BLOCK_SIZE_1D - 1) / BLOCK_SIZE_1D);  /* y   has ny elements */
 
     /* Clear the output buffers, so this version cannot "pass" by reusing
        the results left by version 4 (d_tmp is always reused; d_y_t is the
        same buffer as d_y in default / pinned mode) */
-    gpuErrchk(cudaMemset(d_tmp, 0, nx * sizeof(DATA_TYPE)));
+    gpuErrchk(cudaMemset(d_tmp, 0, bytesTmp));
     gpuErrchk(cudaMemset(d_y_t, 0, bytesY));
 
     /* The PolyBench time includes transfers + kernels (default / pinned) or
@@ -786,17 +813,16 @@ int main(int argc, char **argv)
   gpuErrchk(cudaFree(d_x));
   gpuErrchk(cudaFree(d_y));
 #endif
-#ifdef USE_PINNED
-  gpuErrchk(cudaHostUnregister(h_A));
-  gpuErrchk(cudaHostUnregister(h_x));
-  gpuErrchk(cudaHostUnregister(h_y));
-  gpuErrchk(cudaHostUnregister(h_y_t));
-#endif
-#ifdef USE_MANAGED
+#if defined(USE_MANAGED)
   managed_free(A);
   managed_free(x);
   managed_free(y_gpu);
   managed_free(y_gpu_t);
+#elif defined(USE_PINNED)
+  pinned_free(A);
+  pinned_free(x);
+  pinned_free(y_gpu);
+  pinned_free(y_gpu_t);
 #else
   POLYBENCH_FREE_ARRAY(A);
   POLYBENCH_FREE_ARRAY(x);
