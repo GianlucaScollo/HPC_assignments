@@ -28,9 +28,9 @@ The implementation names describe different parallelization strategies. In parti
 
 ## Build configuration
 
-The Makefile uses the shared build infrastructure in `utilities/`. It selects the implementation through `IMPL` and adds the validation source and header locally.
+The Makefile uses the shared build infrastructure in `utilities/`. It selects the implementation through `IMPL` and links the validation helper locally.
 
-The ATAX Makefile should define these variables **before** including `c2.mk`:
+The ATAX Makefile defines these variables **before** including `c2.mk`:
 
 ```makefile
 IMPL ?= atax_seq.c
@@ -48,7 +48,7 @@ This allows the validation files to be included automatically, without specifyin
 The PolyBench dataset is selected through a compiler definition:
 
 | Dataset | Dimensions |
-|---|---:|
+|---|:---:|
 | `MINI_DATASET` | 32 × 32 |
 | `SMALL_DATASET` | 500 × 500 |
 | `STANDARD_DATASET` | 4000 × 4000 |
@@ -58,7 +58,7 @@ The `EXTRALARGE_DATASET` is not included in the standard reproduction script bec
 
 ## Build and run
 
-Run the commands from this directory.
+Run the commands from this directory (`linear-algebra/kernels/atax/`).
 
 Sequential baseline, MINI dataset:
 
@@ -90,7 +90,7 @@ OMP_NUM_THREADS=4 make IMPL=atax_partial.c EXT_CFLAGS="-DMINI_DATASET -DPOLYBENC
 
 The validation helper compares the computed output vector with a reference vector saved from the sequential implementation. It first checks the dataset dimensions and then compares each element using combined absolute and relative tolerances:
 
-```text
+```Plaintext
 absolute_error <= atol + rtol * abs(reference)
 ```
 
@@ -107,13 +107,10 @@ chmod +x scripts/run_benchmarks.sh
 ./scripts/run_benchmarks.sh
 ```
 
-The script runs the implementations and datasets listed there and stores the terminal output under `OpenMP_assignment/results/`. The output includes the PolyBench timing when `POLYBENCH_TIME` is enabled, along with any validation messages printed by the executable.
-
-For a single implementation or dataset, use the commands above instead.
+The script runs all the implementations across all the datasets and saves log file in `OpenMP_assignment/results/`.
 
 ## Notes
 
 - The sequential implementation is the reference for numerical validation.
 - Small floating-point differences are expected in parallel implementations that change the order of accumulation.
 - For fair performance comparisons, use the same dataset, compiler options, and number of threads.
-- Generated executables and dependency files are not tracked by Git.
