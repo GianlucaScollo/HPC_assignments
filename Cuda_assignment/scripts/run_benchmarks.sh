@@ -16,7 +16,7 @@ set -euo pipefail
 # in time and are less affected by drifts of the machine state.
 #
 # How to read the logs against each other:
-#   - default vs pinned : only the GPU "total" times should change (transfers).
+#   - default vs pinned:  only the GPU "total" times should change (transfers).
 #                         The HOST times and the GPU "kernels" times should be
 #                         the same, so any difference there is measurement noise.
 #   - default vs managed: the GPU "total" times change, and the HOST times may
@@ -25,8 +25,8 @@ set -euo pipefail
 #                         host versions read them from there.
 #
 # Optional environment variable:
-#   REPS=<n>   number of executions of each configuration (default: 1)
-#              e.g.  REPS=5 ./run_benchmarks.sh
+#   REPS=<n>       number of executions of each configuration (default: 1) e.g.  REPS=5 ./run_benchmarks.sh
+#   VERBOSE=<0|1>  whether to print verbose build output (default: 0)
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -45,10 +45,17 @@ DATASETS=(
 # Memory modes: name used in the log file name, and extra compiler flags
 MODE_NAMES=("default" "pinned"       "managed")
 MODE_FLAGS=(""        "-DUSE_PINNED" "-DUSE_MANAGED")
+MODE_DESCS=("pageable host memory" "page-locked (cudaHostRegister)" "unified memory (cudaMallocManaged)")
 
 REPS="${REPS:-1}"
 if ! [[ "${REPS}" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: REPS must be a positive integer (got '${REPS}')" >&2
+    exit 1
+fi
+
+VERBOSE="${VERBOSE:-0}"
+if ! [[ "${VERBOSE}" =~ ^[01]$ ]]; then
+    echo "Error: VERBOSE must be 0 or 1 (got '${VERBOSE}')" >&2
     exit 1
 fi
 
@@ -79,11 +86,10 @@ for m in "${!MODE_NAMES[@]}"; do
     {
         echo "ATAX comparison benchmark runs"
         echo "Implementation: ${IMPLEMENTATION}"
-        echo "Memory mode: ${MODE_NAMES[$m]} (extra flags: '${MODE_FLAGS[$m]}')"
+        echo "Memory mode: ${MODE_NAMES[$m]} - ${MODE_DESCS[$m]} (extra flags: ${MODE_FLAGS[$m]:-none})"
         echo "Repetitions per configuration: ${REPS}"
         echo "Date: $(date)"
         echo "Host: $(hostname) | cores: $(nproc) | OMP_NUM_THREADS: ${OMP_NUM_THREADS:-not set (OpenMP default)}"
-        echo "Power mode: $( (nvpmodel -q 2>/dev/null | tr '\n' ' ') || true )"
         echo "Log file: ${log}"
         echo
     } | tee "${log}"
@@ -106,15 +112,20 @@ for dataset in "${DATASETS[@]}"; do
         )
 
         {
-            echo "============================================================"
+            echo "================================================================================="
             echo "Dataset: ${dataset} | Implementation: ${IMPLEMENTATION} | Memory: ${MODE_NAMES[$m]}"
-            echo "============================================================"
+            echo "================================================================================="
         } | tee -a "${log}"
 
-        # Build once per configuration; a failure is logged and the script
-        # goes on with the next configuration
-        if ! make "${make_args[@]}" clean all 2>&1 | tee -a "${log}"; then
-            echo "!!! BUILD FAILED: ${dataset} (${MODE_NAMES[$m]})" | tee -a "${log}"
+        # Build once per configuration (default silent build, print output only on error);
+        # A failure is logged and the script goes on with the next configuration
+        if build_out=$(make "${make_args[@]}" clean all 2>&1); then
+            if [[ "${VERBOSE}" == "1" ]]; then
+                echo "${build_out}" | tee -a "${log}"
+            fi
+        else
+            echo "${build_out}" | tee -a "${log}"
+            echo "!!! BUILD FAILED: ${dataset}" | tee -a "${log}"
             FAILED=$((FAILED + 1))
             echo | tee -a "${log}"
             continue
@@ -123,7 +134,7 @@ for dataset in "${DATASETS[@]}"; do
         # Run the executable REPS times (no rebuild needed in between)
         for ((rep = 1; rep <= REPS; rep++)); do
             echo "--- Run ${rep}/${REPS} ---" | tee -a "${log}"
-            if ! make "${make_args[@]}" run 2>&1 | tee -a "${log}"; then
+            if ! make -s "${make_args[@]}" run 2>&1 | tee -a "${log}"; then
                 echo "!!! RUN FAILED: ${dataset} (${MODE_NAMES[$m]}), run ${rep}" | tee -a "${log}"
                 FAILED=$((FAILED + 1))
             fi
