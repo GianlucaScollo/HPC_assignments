@@ -604,7 +604,7 @@ int main(int argc, char **argv)
                   POLYBENCH_ARRAY(y_seq),
                   POLYBENCH_ARRAY(tmp));
   polybench_stop_instruments;
-  printf("[HOST   (CPU) sequential       ] time (s): ");
+  printf("[ HOST    (CPU)  sequential ]                          time (s): ");
   polybench_print_instruments;
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_seq));
   printf("\n");
@@ -617,7 +617,7 @@ int main(int argc, char **argv)
                   POLYBENCH_ARRAY(y_omp),
                   POLYBENCH_ARRAY(tmp));
   polybench_stop_instruments;
-  printf("[HOST   (CPU) OpenMP           ] time (s): ");
+  printf("[ HOST    (CPU)  OpenMP ]                              time (s): ");
   polybench_print_instruments;
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_omp));
   printf("\n");
@@ -633,9 +633,9 @@ int main(int argc, char **argv)
                     POLYBENCH_ARRAY(tmp),
                     &t_omp_tr);
   polybench_stop_instruments;
-  printf("[HOST   (CPU) OpenMP transp. total ] time (s): ");
+  printf("[ HOST    (CPU)  OpenMP transp. total ]                time (s): ");
   polybench_print_instruments;
-  printf("[HOST   (CPU) OpenMP transp. only  ] time (s): %0.6f\n", t_omp_tr);
+  printf("[ HOST    (CPU)  OpenMP transp. only transposition ]   time (s): %0.6f\n", t_omp_tr);
   check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_omp_t));
   printf("\n");
 
@@ -724,9 +724,9 @@ int main(int argc, char **argv)
     gpuErrchk(cudaEventSynchronize(k_stop));
     gpuErrchk(cudaEventElapsedTime(&k_ms, k_start, k_stop));
 
-    printf("[DEVICE (GPU) CUDA total         ] time (s): ");
+    printf("[ DEVICE  (GPU)  CUDA total ]                          time (s): ");
     polybench_print_instruments;
-    printf("[DEVICE (GPU) CUDA kernels       ] time (s): %0.6f\n", k_ms * 1.0e-3);
+    printf("[ DEVICE  (GPU)  CUDA kernels ]                        time (s): %0.6f\n", k_ms * 1.0e-3);
     check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_gpu));
     printf("\n");
   }
@@ -783,11 +783,11 @@ int main(int argc, char **argv)
     gpuErrchk(cudaEventElapsedTime(&t_tr, k_start, k_mid));
     gpuErrchk(cudaEventElapsedTime(&t_mv, k_mid, k_stop));
 
-    printf("[DEVICE (GPU) CUDA transp. total ] time (s): ");
+    printf("[ DEVICE  (GPU)  CUDA transp. total ]                  time (s): ");
     polybench_print_instruments;
-    printf("[DEVICE (GPU) CUDA transp. kernels] time (s): %0.6f\n", (t_tr + t_mv) * 1.0e-3);
-    printf("    of which transposition        time (s): %0.6f\n", t_tr * 1.0e-3);
-    printf("    of which two products         time (s): %0.6f\n", t_mv * 1.0e-3);
+    printf("[ DEVICE  (GPU)  CUDA transp. kernels ]                time (s): %0.6f\n", (t_tr + t_mv) * 1.0e-3);
+    printf("    of which transposition                             time (s): %0.6f\n", t_tr * 1.0e-3);
+    printf("    of which two products                              time (s): %0.6f\n", t_mv * 1.0e-3);
     check_reference(ATAX_REFERENCE_PATH, nx, ny, POLYBENCH_ARRAY(y_gpu_t));
     printf("\n");
   }

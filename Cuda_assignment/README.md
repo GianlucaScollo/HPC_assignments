@@ -26,7 +26,7 @@ The ATAX kernel has its own README containing the available implementations, mem
 
 [`linear-algebra/kernels/atax/README.md`](linear-algebra/kernels/atax/README.md)
 
-For example, from the ATAX directory (`linear-algebra/kernels/atax/`:):
+For example, from the ATAX directory (`linear-algebra/kernels/atax/`):
 
 ```bash
 make IMPL=atax_comparison.cu EXT_CFLAGS="-DMINI_DATASET -DPOLYBENCH_TIME" clean all run

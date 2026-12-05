@@ -34,6 +34,7 @@ Before running an experiment, check the README of the relevant assignment and ma
 
 ```text
 HPC_assignments/
+│
 ├── Cuda_assignment/
 │   ├── linear-algebra/
 │   │   └── kernels/
@@ -52,6 +53,7 @@ HPC_assignments/
 │   │   └── run_benchmarks.sh
 │   ├── utilities/
 │   └── README.md
+│
 ├── OpenMP_assignment/
 │   ├── linear-algebra/
 │   │   └── kernels/
@@ -73,6 +75,7 @@ HPC_assignments/
 │   │   └── run_benchmarks.sh
 │   ├── utilities/
 │   └── README.md
+│
 ├── .gitignore
 └── README.md
 ```

@@ -68,10 +68,10 @@ The `EXTRALARGE_DATASET` is not included in the standard reproduction script bec
 atax_comparison.cu supports three mutually exclusive host-device memory management strategies selected at compile time:
 
 | Flag | Mode | Description |
-|---|---|---|
+|:---:|:---:|---|
 | (none) | **Pageable (default)** | Standard host `malloc`, separate device `cudaMalloc` buffers, and explicit `cudaMemcpy` calls included in the GPU total time. |
-| `-DUSE_PINNED` | **Pinned** | Host buffers (`A`, `x`, `y_gpu`, `y_gpu_t`) are allocated in page-locked memory via `cudaMallocHost` (compatible with Jetson) and transferred with explicit `cudaMemcpy`. |
-| `-DUSE_MANAGED` | **Managed (Unified)** | Shared buffers (`A`, `x`, `y_gpu`, `y_gpu_t`) are allocated with `cudaMallocManaged`; no explicit `cudaMemcpy` is performed and `cudaDeviceSynchronize()` is called before stopping the timer. |  
+| <code>&#8209;DUSE_PINNED</code> | **Pinned** | Host buffers (`A`, `x`, `y_gpu`, `y_gpu_t`) are allocated in page-locked memory via `cudaMallocHost` (compatible with Jetson) and transferred with explicit `cudaMemcpy`. |
+| <code>&#8209;DUSE_MANAGED</code> | **Managed (Unified)** | Shared buffers (`A`, `x`, `y_gpu`, `y_gpu_t`) are allocated with `cudaMallocManaged`; no explicit `cudaMemcpy` is performed and `cudaDeviceSynchronize()` is called before stopping the timer. |  
 
 ## Build and run
 
